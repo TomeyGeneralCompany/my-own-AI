@@ -230,6 +230,7 @@ def run(args):
                 restored["completed_updates"] if resume_selection == "latest"
                 else json.loads(best_file.with_suffix(".json").read_text(encoding="utf-8"))["completed_updates"],
         }))
+    trainer.weight_updates = getattr(trainer, "weight_updates", trainer.completed_updates)
     start = time.monotonic()
     trained = 0
     while trained < args.updates:
@@ -243,7 +244,7 @@ def run(args):
         # Deterministic warm decay; never mutate TrainConfig (legacy checkpoints
         # retain their strict architecture and optimizer compatibility).
         rate = trainer.config.learning_rate / math.sqrt(
-            1.0 + trainer.completed_updates / 10000.0)
+            1.0 + trainer.weight_updates / 10000.0)
         for group in trainer.optimizer.param_groups:
             group["lr"] = rate
         controller.state = State.TRAINING
@@ -251,6 +252,7 @@ def run(args):
             loss = trainer.step([batch])
         finally:
             controller.state = State.READY
+        trainer.weight_updates += 1
         trained += 1
         if trained == 1 or trained % 10 == 0:
             print(json.dumps({
@@ -293,6 +295,7 @@ def run(args):
     summary = {
         "completed_updates": trainer.completed_updates,
         "updates_this_run": trained,
+        "weight_updates": trainer.weight_updates,
         "owner_source_count": len(corpus.db.execute(
             "SELECT id FROM documents").fetchall()),
         "learning_units": len(records),

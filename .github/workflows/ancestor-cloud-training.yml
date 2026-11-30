@@ -75,6 +75,9 @@ jobs:
           done < "$RUNNER_TEMP/ancestor-artifact-ids.txt"
           echo "Prior checkpoints found but none passed integrity verification."
           exit 1
+      - name: Examine recovered neural weights before training
+        if: env.ANCESTOR_RESUME != ''
+        run: python -m ancestor.diagnostics --checkpoint "$ANCESTOR_RESUME" --tokenizer "$RUNNER_TEMP/ancestor-inputs/tokenizer.json" --governance "$RUNNER_TEMP/ancestor-inputs/governance.json" --output "$RUNNER_TEMP/baseline.json"
       - name: Train original Ancestor from all eleven works
         shell: bash
         run: |
@@ -85,13 +88,18 @@ jobs:
             --governance "$RUNNER_TEMP/ancestor-inputs/governance.json"
             --heldout "$RUNNER_TEMP/ancestor-inputs/heldout.txt"
             --output "$RUNNER_TEMP/ancestor-trained"
-            --block 1024 --width 384 --layers 6 --heads 6 --ffn 1536
+            --block 2048 --width 384 --layers 6 --heads 6 --ffn 1536
             --updates 50000 --max-minutes 200
           )
           if [ -n "$ANCESTOR_RESUME" ]; then
             args+=(--resume "$ANCESTOR_RESUME")
           fi
           python -m ancestor.cloud_training "${args[@]}"
+      - name: Examine trained and retained neural weights
+        run: |
+          for slot in latest best; do
+            python -m ancestor.diagnostics --checkpoint "$RUNNER_TEMP/ancestor-trained/$slot.pt" --tokenizer "$RUNNER_TEMP/ancestor-inputs/tokenizer.json" --governance "$RUNNER_TEMP/ancestor-inputs/governance.json" --output "$RUNNER_TEMP/ancestor-trained/$slot-exam.json"
+          done
       - name: Retain trained neural weights and full recovery state
         uses: actions/upload-artifact@v4
         with:
@@ -103,5 +111,7 @@ jobs:
             ${{ runner.temp }}/ancestor-trained/best.json
             ${{ runner.temp }}/ancestor-trained/summary.json
             ${{ runner.temp }}/ancestor-trained/cloud-ledger.jsonl
+            ${{ runner.temp }}/ancestor-trained/*-exam.json
+            ${{ runner.temp }}/baseline.json
           retention-days: 90
           if-no-files-found: error
