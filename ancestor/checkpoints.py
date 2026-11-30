@@ -31,6 +31,7 @@ def save_checkpoint(directory: str | Path, trainer: Trainer, *, tokenizer_hash: 
         "train_config":asdict(trainer.config),
         "completed_updates":trainer.completed_updates,
         "tokens_seen":trainer.tokens_seen,
+        "weight_updates":getattr(trainer,"weight_updates",trainer.completed_updates),
         "torch_rng":torch.get_rng_state(),
         "python_rng":random.getstate(),
         "tokenizer_hash":tokenizer_hash,
@@ -79,10 +80,24 @@ def restore_checkpoint(path: str | Path, trainer: Trainer, *,
     for key,value in expected.items():
         if state[key] != value:
             raise ValueError(f"Checkpoint {key} mismatch; refusing reinitialization")
-    if state["model_config"] != trainer.model.manifest():
+    old_cfg=state["model_config"]
+    new_cfg=trainer.model.manifest()
+    expand=(old_cfg["context_length"]==1024 and new_cfg["context_length"]==2048 and
+            {**old_cfg,"context_length":2048}==new_cfg)
+    if old_cfg != new_cfg and not expand:
         raise ValueError("Architecture mismatch")
-    if state["train_config"] != asdict(trainer.config):
+    if state["train_config"] != asdict(trainer.config) and not (expand and
+            {**state["train_config"],"block_size":2048}==asdict(trainer.config)):
         raise ValueError("Training configuration mismatch")
+    if expand:
+        old=state["model_state"]["pos.weight"]
+        state["model_state"]["pos.weight"]=torch.cat((old,old.clone()),dim=0)
+        names=list(dict(trainer.model.named_parameters()))
+        idx=names.index("pos.weight")
+        param_id=state["optimizer_state"]["param_groups"][0]["params"][idx]
+        for key,value in state["optimizer_state"]["state"].get(param_id,{}).items():
+            if isinstance(value,torch.Tensor) and value.shape==old.shape:
+                state["optimizer_state"]["state"][param_id][key]=torch.cat((value,torch.zeros_like(value)),dim=0)
     # State is validated prior to mutating the live model and optimizer.
     if set(state["model_state"]) != set(trainer.model.state_dict()):
         raise ValueError("Model tensor keys mismatch")
@@ -93,6 +108,7 @@ def restore_checkpoint(path: str | Path, trainer: Trainer, *,
     trainer.optimizer.load_state_dict(state["optimizer_state"])
     trainer.completed_updates=int(state["completed_updates"])
     trainer.tokens_seen=int(state["tokens_seen"])
+    trainer.weight_updates=int(state.get("weight_updates",state["completed_updates"]))
     torch.set_rng_state(state["torch_rng"])
     random.setstate(state["python_rng"])
     return {"stage":state["stage"],"objective_id":state["objective_id"],
