@@ -12,6 +12,7 @@ import shutil
 import time
 import math
 import torch
+import torch.nn.functional as F
 import random
 
 from .checkpoints import save_checkpoint, restore_checkpoint
@@ -22,7 +23,18 @@ from .ledger import LearningLedger
 from .governance import Constitution
 from .model import AncestorModel, ModelConfig
 from .tokenizer import ByteBPE
-from .training import TrainConfig, Trainer, controller_completion_batch, masked_next_token_loss
+from .training import (
+    TrainConfig,
+    Trainer,
+    collate_padded_batches,
+    configure_cpu_threads,
+    controller_completion_batch,
+    masked_next_token_loss,
+    resolve_device,
+    resolve_precision,
+)
+
+DEFAULT_PROMPT = "Continue the author's own passage, retaining its terminology and reasoning."
 
 
 def hash_data(data: bytes) -> str:
@@ -75,13 +87,121 @@ def safe_token_segments(tokenizer: ByteBPE, text: str, capacity: int) -> list[st
     return segments
 
 
+def _batch_from_prefix_and_answer(
+    prefix_ids: list[int],
+    answer_ids: list[int],
+    end_id: int,
+    max_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not answer_ids:
+        raise ValueError("Question and target answer must be nonempty")
+    ids = prefix_ids + answer_ids + [end_id]
+    n = len(ids) - 1
+    if n > max_tokens:
+        raise ValueError("Controller completion exceeds neural context; segment the target")
+    x = torch.tensor([ids[:-1]], dtype=torch.long)
+    y = torch.tensor([ids[1:]], dtype=torch.long)
+    mask = torch.zeros((1, n), dtype=torch.float32)
+    start = len(prefix_ids) - 1
+    if start < n:
+        mask[0, start:] = 1.0
+    return x, y, mask
+
+
+class LessonCache:
+    """Pre-tokenizes immutable axioms, prompt, and corpus paragraphs once per run.
+
+    Produces the exact same token IDs and loss masks as `make_lesson`, while avoiding
+    tens of thousands of redundant BPE passes over repeated text.
+    """
+
+    def __init__(self, tokenizer: ByteBPE, constitution: Constitution, capacity: int,
+                 prompt: str = DEFAULT_PROMPT):
+        self.tokenizer = tokenizer
+        self.constitution = constitution
+        self.capacity = capacity
+        self.prompt = prompt
+        self.axioms = constitution.axiom_prefix()
+        self.axiom_prefix_ids = [tokenizer.special_id("<|AXIOM|>")] + tokenizer.encode(self.axioms)
+        self.context_marker = tokenizer.special_id("<|CONTEXT|>")
+        self.derive_prefix_ids = [tokenizer.special_id("<|DERIVE|>")] + tokenizer.encode(prompt + "\n")
+        self.end_id = tokenizer.special_id("<|END|>")
+        self.pad_id = tokenizer.special_id("<|PAD|>")
+        self.base_len = len(self.axiom_prefix_ids) + 1 + len(self.derive_prefix_ids)
+        self.available = capacity - self.base_len - 1
+        if self.available < 16:
+            raise ValueError("Mandatory canonical axioms and task exceed model context")
+        self.max_prior_tokens = self.available // 4
+        self._record_tokens: dict[str, list[int]] = {}
+        self._prior_cache: dict[str, list[int]] = {}
+        self._segment_cache: dict[tuple[str, int], list[list[int]]] = {}
+
+    def _tokens_for(self, record) -> list[int]:
+        cached = self._record_tokens.get(record.id)
+        if cached is None:
+            cached = self.tokenizer.encode(record.exact_text)
+            self._record_tokens[record.id] = cached
+        return cached
+
+    def _prior_context_ids(self, previous) -> list[int]:
+        cached = self._prior_cache.get(previous.id)
+        if cached is not None:
+            return cached
+        prior_ids = self._tokens_for(previous)
+        if len(prior_ids) <= self.max_prior_tokens:
+            self._prior_cache[previous.id] = prior_ids
+            return prior_ids
+        keep = self.max_prior_tokens
+        local_context = ""
+        while keep:
+            try:
+                local_context = self.tokenizer.decode(prior_ids[-keep:])
+                break
+            except UnicodeDecodeError:
+                keep -= 1
+        ctx_ids = self.tokenizer.encode(local_context) if local_context else []
+        self._prior_cache[previous.id] = ctx_ids
+        return ctx_ids
+
+    def _segments_for(self, record, limit: int) -> list[list[int]]:
+        rec_ids = self._tokens_for(record)
+        if not rec_ids:
+            raise ValueError("Empty source lesson")
+        if len(rec_ids) <= limit:
+            return [rec_ids]
+        key = (record.id, limit)
+        cached = self._segment_cache.get(key)
+        if cached is None:
+            text_segments = safe_token_segments(self.tokenizer, record.exact_text, limit)
+            cached = [self.tokenizer.encode(seg) for seg in text_segments]
+            self._segment_cache[key] = cached
+        return cached
+
+    def make_lesson(self, record, previous, cycle: int):
+        if previous and previous.document_id == record.document_id:
+            ctx_ids = self._prior_context_ids(previous)
+        else:
+            ctx_ids = []
+        prefix_ids = self.axiom_prefix_ids + [self.context_marker] + ctx_ids + self.derive_prefix_ids
+        limit = self.capacity - 1 - len(prefix_ids)
+        if limit < 1:
+            raise ValueError("Mandatory axiom/context header leaves no target room")
+        segments = self._segments_for(record, limit)
+        idx = cycle % len(segments)
+        answer_ids = segments[idx]
+        if not record.exact_text.strip():
+            raise ValueError("Question and target answer must be nonempty")
+        batch = _batch_from_prefix_and_answer(prefix_ids, answer_ids, self.end_id, self.capacity)
+        return batch, len(segments), idx
+
+
 def make_lesson(tokenizer: ByteBPE, constitution: Constitution,
                 record, previous, capacity: int, cycle: int):
     # The owner's canonical principles govern all lessons. The previous
     # approved passage supplies local argument continuity, not a replacement
     # philosophical foundation.
     axioms = constitution.axiom_prefix()
-    prompt = "Continue the author's own passage, retaining its terminology and reasoning."
+    prompt = DEFAULT_PROMPT
     local_context = previous.exact_text if previous and previous.document_id == record.document_id else ""
     # Use a deterministic bounded suffix of the immediate prior paragraph.
     # If the axioms + task cannot fit by themselves, fail rather than drop one.
@@ -129,18 +249,49 @@ def heldout_validation(trainer: Trainer, tokenizer: ByteBPE,
     if available < 16:
         raise ValueError("Held-out evaluation does not fit")
     segments = safe_token_segments(tokenizer, heldout, available)
-    batches = [controller_completion_batch(
-        tokenizer, constitution.axiom_prefix(), "",
-        "Continue a previously unseen English passage.", segment,
-        trainer.config.block_size) for segment in segments]
-    # Weight every predicted token rather than privileging the opening paragraph.
-    weighted = [(trainer.validate([batch]), float(batch[2].sum())) for batch in batches]
-    return sum(loss * count for loss, count in weighted) / sum(count for _, count in weighted)
+    end_id = tokenizer.special_id("<|END|>")
+    pad_id = tokenizer.special_id("<|PAD|>")
+    items = [
+        _batch_from_prefix_and_answer(prefix, tokenizer.encode(segment), end_id, trainer.config.block_size)
+        for segment in segments
+    ]
+    # Exact token-weighted loss across all segments, batched for faster CPU/GPU evaluation.
+    trainer.model.eval()
+    total_loss = 0.0
+    total_tokens = 0.0
+    chunk_size = 4
+    with torch.inference_mode():
+        for start in range(0, len(items), chunk_size):
+            x, y, m = collate_padded_batches(items[start:start + chunk_size], pad_id)
+            x, y, m = trainer._to_device(x, y, m)
+            with trainer._autocast():
+                logits = trainer.model(x)
+                logits_f = logits.float() if trainer._amp_dtype is not None else logits
+                losses = F.cross_entropy(
+                    logits_f.reshape(-1, logits_f.size(-1)),
+                    y.reshape(-1),
+                    reduction="none",
+                ).reshape(y.shape)
+            total_loss += float((losses * m).sum().item())
+            total_tokens += float(m.sum().item())
+    return total_loss / total_tokens
 
 
 def run(args):
     if args.updates < 1 or args.max_minutes < 1 or args.block not in (1024, 2048):
         raise ValueError("Invalid cloud training limits")
+    batch_size = int(getattr(args, "batch_size", 1) or 1)
+    accumulation = int(getattr(args, "accumulation", 1) or 1)
+    eval_every = int(getattr(args, "eval_every", 0) or 0)
+    threads = int(getattr(args, "threads", 0) or 0)
+    if batch_size < 1 or accumulation < 1 or eval_every < 0:
+        raise ValueError("Invalid batching or evaluation cadence")
+
+    device = resolve_device(getattr(args, "device", "auto"))
+    precision = resolve_precision(getattr(args, "precision", "auto"), device)
+    if device.type == "cpu":
+        configure_cpu_threads(threads)
+
     corpus = Corpus(args.data)
     records = source_records(corpus)
     tokenizer = ByteBPE.load(args.tokenizer)
@@ -160,8 +311,13 @@ def run(args):
         context_length=args.block,
         width=args.width, layers=args.layers, heads=args.heads,
         ffn_width=args.ffn))
-    trainer = Trainer(model, TrainConfig(
-        block_size=args.block, accumulation=1, microbatch=1))
+    # Keep TrainConfig strictly compatible with existing recovery checkpoints.
+    trainer = Trainer(
+        model,
+        TrainConfig(block_size=args.block, accumulation=1, microbatch=1),
+        device=device,
+        precision=precision,
+    )
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     controller = Controller(corpus, ContextBuilder(tokenizer, constitution, args.block),
@@ -228,70 +384,153 @@ def run(args):
             "resumed_controller_updates": trainer.completed_updates,
             "resume_best_checkpoint_updates":
                 restored["completed_updates"] if resume_selection == "latest"
-                else json.loads(best_file.with_suffix(".json").read_text(encoding="utf-8"))["completed_updates"],
+                else json.loads((Path(args.resume).parent / "best.json").read_text())["completed_updates"],
+            "device": str(device),
+            "precision": trainer.precision,
+            "batch_size": batch_size,
+            "accumulation": accumulation,
         }))
+
+    lesson_cache = LessonCache(tokenizer, constitution, args.block)
     trainer.weight_updates = getattr(trainer, "weight_updates", trainer.completed_updates)
+    best_loss_so_far = previous_best
+    midrun_best_path: Path | None = None
+    next_eval_at = eval_every if eval_every > 0 else 0
+
     start = time.monotonic()
     trained = 0
+    opt_steps = 0
+    step_lessons_target = batch_size * accumulation
+
     while trained < args.updates:
         # Leave a cushion for evaluation, checkpoint write, and Actions artifact upload.
         if trained and (time.monotonic() - start) >= (args.max_minutes * 60):
             break
-        current, prior, cycle = controller.cloud_exposure_selection(
-            records, trainer.completed_updates, args.seed)
-        batch, count, index = make_lesson(
-            tokenizer, constitution, current, prior, args.block, cycle)
+
         # Deterministic warm decay; never mutate TrainConfig (legacy checkpoints
         # retain their strict architecture and optimizer compatibility).
         rate = trainer.config.learning_rate / math.sqrt(
             1.0 + trainer.weight_updates / 10000.0)
         for group in trainer.optimizer.param_groups:
             group["lr"] = rate
-        controller.state = State.TRAINING
-        try:
-            loss = trainer.step([batch])
-        finally:
-            controller.state = State.READY
-        trainer.weight_updates += 1
-        trained += 1
-        if trained == 1 or trained % 10 == 0:
-            print(json.dumps({
-                "completed_updates": trainer.completed_updates,
-                "source_id": current.id,
-                "source_segment": index+1,
-                "total_segments": count,
-                "training_loss": round(loss, 6),
-            }))
+
+        if step_lessons_target == 1:
+            current, prior, cycle = controller.cloud_exposure_selection(
+                records, trainer.completed_updates, args.seed)
+            batch, count, index = lesson_cache.make_lesson(current, prior, cycle)
+            controller.state = State.TRAINING
+            try:
+                loss = trainer.step([batch])
+            finally:
+                controller.state = State.READY
+            trainer.weight_updates += 1
+            trained += 1
+            opt_steps += 1
+            if trained == 1 or trained % 10 == 0:
+                print(json.dumps({
+                    "completed_updates": trainer.completed_updates,
+                    "source_id": current.id,
+                    "source_segment": index + 1,
+                    "total_segments": count,
+                    "training_loss": round(loss, 6),
+                }))
+        else:
+            remaining = args.updates - trained
+            n_take = min(remaining, step_lessons_target)
+            cursor = trainer.completed_updates
+            raw_lessons = []
+            last_meta = None
+            for offset in range(n_take):
+                current, prior, cycle = controller.cloud_exposure_selection(
+                    records, cursor + offset, args.seed)
+                batch, count, index = lesson_cache.make_lesson(current, prior, cycle)
+                raw_lessons.append(batch)
+                last_meta = (current.id, index + 1, count)
+            # Group lessons within this step by token length to minimize padding waste.
+            raw_lessons.sort(key=lambda item: item[0].size(1))
+            microbatches = [
+                collate_padded_batches(raw_lessons[i:i + batch_size], lesson_cache.pad_id)
+                for i in range(0, len(raw_lessons), batch_size)
+            ]
+            controller.state = State.TRAINING
+            try:
+                loss = trainer.step_batched(microbatches, cursor_increment=n_take)
+            finally:
+                controller.state = State.READY
+            trainer.weight_updates += 1
+            trained += n_take
+            opt_steps += 1
+            if opt_steps == 1 or opt_steps % 10 == 0:
+                elapsed = max(1e-6, time.monotonic() - start)
+                print(json.dumps({
+                    "completed_updates": trainer.completed_updates,
+                    "weight_updates": trainer.weight_updates,
+                    "source_id": last_meta[0],
+                    "source_segment": last_meta[1],
+                    "total_segments": last_meta[2],
+                    "training_loss": round(loss, 6),
+                    "lessons_per_sec": round(trained / elapsed, 2),
+                }))
+
+        # Periodically check held-out loss during long runs so mid-run improvements
+        # are captured even if later steps in the same session fluctuate upward.
+        if next_eval_at and trained >= next_eval_at and trained < args.updates:
+            mid_val = heldout_validation(trainer, tokenizer, constitution, text)
+            if math.isfinite(mid_val) and mid_val < best_loss_so_far:
+                best_loss_so_far = mid_val
+                midrun_best_path = save_checkpoint(
+                    output, trainer,
+                    tokenizer_hash=tokenizer.digest(), constitution=constitution,
+                    corpus_manifest_hash=source_hash, stage="FOUNDATIONAL_MANUSCRIPT_EXPOSURE",
+                    objective_id="CLOUD_PARAGRAPH_CONDITIONED_TRAINING",
+                    ledger_offset=len(controller.ledger.events()))
+                print(json.dumps({
+                    "event": "midrun_best_captured",
+                    "completed_updates": trainer.completed_updates,
+                    "weight_updates": trainer.weight_updates,
+                    "heldout_loss": mid_val,
+                }))
+            while next_eval_at <= trained:
+                next_eval_at += eval_every
+
     if trained == 0:
         raise RuntimeError("No training update completed")
     validation = heldout_validation(trainer, tokenizer, constitution, text)
     if not math.isfinite(validation):
         raise FloatingPointError("Nonfinite held-out score; no checkpoint promotion")
     # Compare against revalidated weights, never a stale summary.json scalar.
-    improved = validation < previous_best
-    best_loss = min(validation, previous_best)
-    controller.ledger.append({"type": "CLOUD_EXPOSURE_VALIDATED",
+    final_beats_best = validation < best_loss_so_far
+    best_loss = min(validation, best_loss_so_far)
+    improved = best_loss < previous_best
+    controller.ledger.append({
+        "type": "CLOUD_EXPOSURE_VALIDATED",
         "completed_updates": trainer.completed_updates,
-        "heldout_loss": validation, "best_heldout_loss": best_loss,
-        "improved": improved, "source_hash": source_hash})
+        "heldout_loss": validation,
+        "best_heldout_loss": best_loss,
+        "improved": improved,
+        "source_hash": source_hash,
+    })
     checkpoint = save_checkpoint(
         output, trainer,
         tokenizer_hash=tokenizer.digest(), constitution=constitution,
         corpus_manifest_hash=source_hash, stage="FOUNDATIONAL_MANUSCRIPT_EXPOSURE",
         objective_id="CLOUD_PARAGRAPH_CONDITIONED_TRAINING",
         ledger_offset=len(controller.ledger.events()))
-    if improved:
+    if final_beats_best:
         best_checkpoint = checkpoint
+    elif midrun_best_path is not None:
+        best_checkpoint = midrun_best_path
     elif previous_best_path:
         best_checkpoint = previous_best_path
     else:
         raise RuntimeError("No valid best checkpoint to preserve")
     # In a local restart the selected best file may already be in output.
-    if best_checkpoint.resolve() != (output/"best.pt").resolve():
-        shutil.copy2(best_checkpoint, output/"best.pt")
-        shutil.copy2(best_checkpoint.with_suffix(".json"), output/"best.json")
-    shutil.copy2(checkpoint, output/"latest.pt")
-    shutil.copy2(checkpoint.with_suffix(".json"), output/"latest.json")
+    if best_checkpoint.resolve() != (output / "best.pt").resolve():
+        shutil.copy2(best_checkpoint, output / "best.pt")
+        shutil.copy2(best_checkpoint.with_suffix(".json"), output / "best.json")
+    shutil.copy2(checkpoint, output / "latest.pt")
+    shutil.copy2(checkpoint.with_suffix(".json"), output / "latest.json")
+    elapsed_total = max(1e-6, time.monotonic() - start)
     summary = {
         "completed_updates": trainer.completed_updates,
         "updates_this_run": trained,
@@ -302,15 +541,21 @@ def run(args):
         "heldout_loss": validation,
         "best_heldout_loss": best_loss,
         "best_improved_this_run": improved,
+        "midrun_best_captured": midrun_best_path is not None and not final_beats_best,
         "resume_selection": resume_selection,
         "resume_latest_heldout_loss": resume_latest_loss,
         "resume_best_heldout_loss": resume_best_loss,
         "learning_rate": trainer.optimizer.param_groups[0]["lr"],
+        "device": str(device),
+        "precision": trainer.precision,
+        "batch_size": batch_size,
+        "accumulation": accumulation,
+        "lessons_per_sec": round(trained / elapsed_total, 2),
         "governance_sha256": constitution.digest(),
         "tokenizer_sha256": tokenizer.digest(),
         "corpus_identity": source_hash,
     }
-    (output/"summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary))
     return summary
 
@@ -330,6 +575,12 @@ def main(argv=None):
     parser.add_argument("--layers", type=int, default=6)
     parser.add_argument("--heads", type=int, default=6)
     parser.add_argument("--ffn", type=int, default=1536)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--accumulation", type=int, default=1)
+    parser.add_argument("--eval-every", type=int, default=0)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--precision", default="auto")
+    parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1729)
     run(parser.parse_args(argv))
 

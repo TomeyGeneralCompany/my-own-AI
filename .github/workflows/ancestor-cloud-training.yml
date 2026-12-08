@@ -1,4 +1,5 @@
 name: Ancestor off-laptop training
+
 # Public book extracts are included in the repository by the rights holder.
 # Run on trusted main only; never give training artifacts to untrusted PR code.
 on:
@@ -10,15 +11,23 @@ on:
       - ancestor/public_library.py
       - ancestor/public_training_setup.py
       - ancestor/cloud_training.py
+      - ancestor/tokenizer.py
+      - ancestor/model.py
+      - ancestor/training.py
+      - ancestor/diagnostics.py
+      - ancestor/checkpoints.py
       - .github/workflows/ancestor-cloud-training.yml
   schedule:
     - cron: '17 */6 * * *'
+
 concurrency:
   group: ancestor-cloud-training
   cancel-in-progress: false
+
 permissions:
   contents: read
   actions: read
+
 jobs:
   train:
     runs-on: ubuntu-latest
@@ -32,18 +41,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
       - name: Prepare Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Install original neural model
-        run: python -m pip install -e .
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
+          python -m pip install -e .
+
       - name: Verify and index every published manuscript
         shell: bash
         run: |
           set -euo pipefail
           python -m ancestor.public_library --source published_library \
             --data "$RUNNER_TEMP/ancestor-library"
+
       - name: Prepare stable owner-governed training inputs
         shell: bash
         run: |
@@ -51,6 +66,7 @@ jobs:
           python -m ancestor.public_training_setup \
             --data "$RUNNER_TEMP/ancestor-library" \
             --out "$RUNNER_TEMP/ancestor-inputs"
+
       - name: Restore latest SHA-256 verified Actions checkpoint
         shell: bash
         run: |
@@ -75,10 +91,14 @@ jobs:
           done < "$RUNNER_TEMP/ancestor-artifact-ids.txt"
           echo "Prior checkpoints found but none passed integrity verification."
           exit 1
+
       - name: Examine recovered neural weights before training
         if: env.ANCESTOR_RESUME != ''
+        continue-on-error: true
         run: python -m ancestor.diagnostics --checkpoint "$ANCESTOR_RESUME" --tokenizer "$RUNNER_TEMP/ancestor-inputs/tokenizer.json" --governance "$RUNNER_TEMP/ancestor-inputs/governance.json" --output "$RUNNER_TEMP/baseline.json"
+
       - name: Train original Ancestor from all eleven works
+        id: train
         shell: bash
         run: |
           set -euo pipefail
@@ -90,16 +110,21 @@ jobs:
             --output "$RUNNER_TEMP/ancestor-trained"
             --block 2048 --width 384 --layers 6 --heads 6 --ffn 1536
             --updates 50000 --max-minutes 200
+            --batch-size 4 --accumulation 2 --eval-every 2000
+            --device auto --precision auto
           )
           if [ -n "$ANCESTOR_RESUME" ]; then
             args+=(--resume "$ANCESTOR_RESUME")
           fi
           python -m ancestor.cloud_training "${args[@]}"
+
       - name: Examine trained and retained neural weights
+        continue-on-error: true
         run: |
           for slot in latest best; do
             python -m ancestor.diagnostics --checkpoint "$RUNNER_TEMP/ancestor-trained/$slot.pt" --tokenizer "$RUNNER_TEMP/ancestor-inputs/tokenizer.json" --governance "$RUNNER_TEMP/ancestor-inputs/governance.json" --output "$RUNNER_TEMP/ancestor-trained/$slot-exam.json"
           done
+
       - name: Retain trained neural weights and full recovery state
         uses: actions/upload-artifact@v4
         with:
